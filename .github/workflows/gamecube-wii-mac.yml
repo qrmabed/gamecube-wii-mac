@@ -1,0 +1,51 @@
+# korys kool konsoles: builds the GameCube and Wii apps' emulator (Dolphin + the family's home screen) for
+# Apple-chip Macs. One build serves both apps; make-gamecube-app / make-wii-app on sophia dress it as each.
+name: gamecube-wii-mac
+
+on:
+  push:
+    branches: [gamecube-wii]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Tools
+        run: brew install qt ninja
+      - name: "Configure, tuned for Apple M-series (-mcpu=apple-m2, link-time optimisation)"
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DCMAKE_PREFIX_PATH="$(brew --prefix qt)" \
+            -DCMAKE_C_FLAGS=-mcpu=apple-m2 -DCMAKE_CXX_FLAGS=-mcpu=apple-m2 \
+            -DENABLE_LTO=ON \
+            -DUSE_SYSTEM_LIBS=OFF \
+            -DPOSTPROCESS_BUNDLE=ON \
+            -DMACOS_CODE_SIGNING=OFF \
+            -DENABLE_TESTS=OFF -DENABLE_ANALYTICS=OFF -DENABLE_AUTOUPDATE=OFF \
+            -DUSE_DISCORD_PRESENCE=OFF -DENABLE_CLI_TOOL=OFF
+      - name: Build
+        run: cmake --build build --target dolphin-emu
+      - name: Check the app carries everything it needs
+        run: |
+          app=$(find build -maxdepth 3 -name "DolphinQt.app" -type d | head -1)
+          echo "app: $app"
+          ls "$app/Contents/MacOS" "$app/Contents/Frameworks" | head -60
+          if otool -L "$app/Contents/MacOS/DolphinQt" | grep -E "/opt/homebrew|/usr/local"; then
+            echo "the app still points outside itself"; exit 1
+          fi
+      - name: Pack
+        run: |
+          app=$(find build -maxdepth 3 -name "DolphinQt.app" -type d | head -1)
+          ditto -c -k --keepParent "$app" gamecube-wii-macos-arm64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gamecube-wii-macos-arm64
+          path: gamecube-wii-macos-arm64.zip
+          retention-days: 14

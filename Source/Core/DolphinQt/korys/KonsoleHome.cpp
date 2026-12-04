@@ -1,0 +1,861 @@
+// korys kool konsoles: the shared home screen. See KonsoleHome.h and common/DESIGN.md.
+#include "KonsoleHome.h"
+
+#include <QCryptographicHash>
+#include <QDateTime>
+#include <QDir>
+#include <QDragEnterEvent>
+#include <QDropEvent>
+#include <QFile>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QFontMetricsF>
+#include <QFutureWatcher>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QMimeData>
+#include <QPainter>
+#include <QPainterPath>
+#include <QRegularExpression>
+#include <QSaveFile>
+#include <QtConcurrent/QtConcurrentRun>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+
+#ifdef __APPLE__
+#include <objc/message.h>
+#include <objc/runtime.h>
+#endif
+
+namespace Konsole
+{
+namespace
+{
+QString s_tag = QStringLiteral("konsole");
+constexpr int kMaxRecent = 12;
+
+QColor Hex(const char* s) { return QColor(QString::fromLatin1(s)); }
+
+QFont Font(qreal px, int weight = QFont::Normal)
+{
+  QFont f;  // the system font (SF Pro on a Mac)
+  f.setPixelSize(int(std::lround(px)));
+  f.setWeight(QFont::Weight(weight));
+  return f;
+}
+
+// A rounded rectangle of `size` grown by `spread`, blurred by `blur` (three box passes ≈ a gaussian), in `color` at
+// `alpha`. The image is `size` + 2 × (spread + blur) big; draw it at -(spread + blur).
+// Game art in a rounded box: near-square art fills it; banners and box covers are shown whole (centred).
+void DrawArt(QPainter& p, const QRectF& r, qreal radius, const QImage& art, const QColor& panel, qreal dpr)
+{
+  QPainterPath clip;
+  clip.addRoundedRect(r, radius, radius);
+  p.save();
+  p.setPen(Qt::NoPen);
+  p.setBrush(panel);
+  p.drawPath(clip);
+  p.setClipPath(clip);
+  const qreal ar = art.width() / qreal(std::max(1, art.height()));
+  if (ar > 0.85 && ar < 1.18)
+  {
+    const QImage scaled = art.scaled((r.size() * dpr).toSize(), Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
+    QRectF src(0, 0, scaled.width(), scaled.height());
+    const qreal want = r.width() / r.height();
+    if (src.width() / src.height() > want)
+      src = QRectF((src.width() - src.height() * want) / 2, 0, src.height() * want, src.height());
+    else
+      src = QRectF(0, (src.height() - src.width() / want) / 2, src.width(), src.width() / want);
+    p.drawImage(r, scaled, src);
+  }
+  else
+  {
+    const QSizeF fit = QSizeF(art.size()).scaled(r.size(), Qt::KeepAspectRatio);
+    const QRectF dst(r.center().x() - fit.width() / 2, r.center().y() - fit.height() / 2, fit.width(), fit.height());
+    p.drawImage(dst, art.scaled((fit * dpr).toSize(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
+  }
+  p.restore();
+}
+
+QImage SoftGlow(QSize size, qreal radius, int spread, int blur, QColor color, qreal alpha)
+{
+  const int pad = spread + blur;
+  const int W = size.width() + 2 * pad, H = size.height() + 2 * pad;
+  std::vector<float> a(size_t(W) * size_t(H), 0.f), tmp(a.size());
+  {
+    QImage mask(W, H, QImage::Format_Alpha8);
+    mask.fill(0);
+    QPainter mp(&mask);
+    mp.setRenderHint(QPainter::Antialiasing);
+    mp.setPen(Qt::NoPen);
+    mp.setBrush(Qt::black);
+    mp.drawRoundedRect(QRectF(blur, blur, size.width() + 2 * spread, size.height() + 2 * spread), radius + spread,
+                       radius + spread);
+    mp.end();
+    for (int y = 0; y < H; y++)
+      for (int x = 0; x < W; x++)
+        a[size_t(y) * W + x] = mask.constScanLine(y)[x] / 255.f;
+  }
+  const int r = std::max(1, blur / 3);
+  for (int pass = 0; pass < 3; pass++)
+  {
+    for (int y = 0; y < H; y++)  // horizontal
+    {
+      float acc = 0;
+      const float* row = &a[size_t(y) * W];
+      float* out = &tmp[size_t(y) * W];
+      for (int x = -r; x <= r; x++)
+        acc += row[std::clamp(x, 0, W - 1)];
+      for (int x = 0; x < W; x++)
+      {
+        out[x] = acc / float(2 * r + 1);
+        acc += row[std::min(x + r + 1, W - 1)] - row[std::max(x - r, 0)];
+      }
+    }
+    for (int x = 0; x < W; x++)  // vertical
+    {
+      float acc = 0;
+      for (int y = -r; y <= r; y++)
+        acc += tmp[size_t(std::clamp(y, 0, H - 1)) * W + x];
+      for (int y = 0; y < H; y++)
+      {
+        a[size_t(y) * W + x] = acc / float(2 * r + 1);
+        acc += tmp[size_t(std::min(y + r + 1, H - 1)) * W + x] - tmp[size_t(std::max(y - r, 0)) * W + x];
+      }
+    }
+  }
+  QImage img(W, H, QImage::Format_ARGB32_Premultiplied);
+  for (int y = 0; y < H; y++)
+  {
+    QRgb* line = reinterpret_cast<QRgb*>(img.scanLine(y));
+    for (int x = 0; x < W; x++)
+    {
+      const float v = std::clamp(a[size_t(y) * W + x] * float(alpha), 0.f, 1.f);
+      line[x] = qPremultiply(qRgba(color.red(), color.green(), color.blue(), int(v * 255)));
+    }
+  }
+  return img;
+}
+}  // namespace
+
+const QColor& Text() { static QColor c = Hex("#F2F4F7"); return c; }
+const QColor& Dim() { static QColor c = Hex("#8A8F9C"); return c; }
+const QColor& Alert() { static QColor c = Hex("#FF5A5F"); return c; }
+
+QString SlugFromEnv(const QString& fallback)
+{
+  const QString s = qEnvironmentVariable("KONSOLE_SLUG");
+  return s.isEmpty() ? fallback : s;
+}
+
+Theme ThemeFor(const QString& slug)
+{
+  Theme t;
+  t.slug = slug;
+  auto set = [&](const char* app, const char* ink, const char* panel, const char* a, const char* a2, Glyph g,
+                 const char* hint, std::initializer_list<const char*> exts) {
+    QStringList ext;
+    for (const char* e : exts)
+      ext << QLatin1String(e);
+    t.app = QString::fromUtf8(app);
+    t.ink = Hex(ink); t.panel = Hex(panel); t.accent = Hex(a); t.accent2 = Hex(a2);
+    t.glyph = g; t.hint = QString::fromUtf8(hint); t.extensions = ext;
+    t.ok = t.accent;
+  };
+  if (slug == QLatin1String("gamecube"))
+    set("GameCube", "#0D0B16", "#17142A", "#8C7BFF", "#5A47D6", Glyph::Cube, ".iso / .rvz / .gcm / .ciso",
+        {"iso", "rvz", "gcm", "ciso", "gcz", "dol", "elf"});
+  else if (slug == QLatin1String("wii"))
+    set("Wii", "#0C1016", "#151B24", "#34BEED", "#E8EEF3", Glyph::Ring, ".iso / .rvz / .wbfs / .wad",
+        {"iso", "rvz", "wbfs", "wad", "gcz", "wia", "dol", "elf"});
+  else if (slug == QLatin1String("ps2"))
+    set("PS2", "#07080F", "#12142A", "#3B66FF", "#9AA8FF", Glyph::Tower, ".iso / .chd / .cso / .bin",
+        {"iso", "chd", "cso", "zso", "bin", "img", "gz", "elf"});
+  else if (slug == QLatin1String("ds"))
+    set("DS", "#0F1013", "#1A1C21", "#DDE3EA", "#4FA3FF", Glyph::Screens, ".nds", {"nds", "srl", "dsi", "ids"});
+  else if (slug == QLatin1String("3ds"))
+    set("3DS", "#120C0D", "#221617", "#FF3B4A", "#FF9AA1", Glyph::Screens3D, ".3ds / .cci / .cia / .3dsx",
+        {"3ds", "cci", "cia", "3dsx", "cxi", "app", "elf", "axf"});
+  else if (slug == QLatin1String("psp"))
+    set("PSP", "#07080A", "#14161B", "#4C8DFF", "#BFD4FF", Glyph::Wide, ".iso / .cso / .chd / .pbp",
+        {"iso", "cso", "chd", "pbp", "elf", "prx"});
+  else if (slug == QLatin1String("switch"))
+    set("Switch", "#0E0F13", "#171920", "#FF4655", "#19C3E6", Glyph::Plus, ".nsp / .xci", {"nsp", "xci", "nca", "nro"});
+  else
+  {
+    set("Xbox", "#090E0A", "#121A13", "#96EB32", "#4FA82A", Glyph::Disc, ".iso", {"iso", "xiso"});
+    t.article = QStringLiteral("an");
+  }
+  // red themes: "all good" must not look like an error
+  if (slug == QLatin1String("switch"))
+    t.ok = t.accent2;
+  else if (slug == QLatin1String("3ds"))
+    t.ok = Hex("#FFD3D6");
+  else if (slug == QLatin1String("ps2") || slug == QLatin1String("ds"))
+    t.ok = t.accent2;
+  return t;
+}
+
+void DrawGlyph(QPainter& p, const QRectF& r, const Theme& th, const QColor& backdrop)
+{
+  p.save();
+  p.setRenderHint(QPainter::Antialiasing);
+  const qreal s = std::min(r.width(), r.height());
+  const QPointF c = r.center();
+  const qreal w = s * 0.12;  // stroke
+  auto pen = [&](const QColor& col, qreal width) {
+    QPen pe(col, width);
+    pe.setCapStyle(Qt::RoundCap);
+    pe.setJoinStyle(Qt::RoundJoin);
+    return pe;
+  };
+  switch (th.glyph)
+  {
+  case Glyph::Plus:
+  {
+    p.setPen(Qt::NoPen);
+    p.setBrush(th.accent);
+    p.drawRoundedRect(QRectF(c.x() - s / 2, c.y() - w * 0.8, s, w * 1.6), w * 0.8, w * 0.8);
+    p.setBrush(th.accent2);
+    p.drawRoundedRect(QRectF(c.x() - w * 0.8, c.y() - s / 2, w * 1.6, s), w * 0.8, w * 0.8);
+    break;
+  }
+  case Glyph::Disc:
+  {
+    p.setBrush(Qt::NoBrush);
+    p.setPen(pen(th.accent, w));
+    p.drawEllipse(c, s / 2 - w / 2, s / 2 - w / 2);
+    p.setPen(pen(th.accent2, w * 0.7));
+    p.drawEllipse(c, s * 0.18, s * 0.18);
+    p.setPen(Qt::NoPen);
+    p.setBrush(th.accent);
+    p.drawEllipse(c, s * 0.07, s * 0.07);
+    break;
+  }
+  case Glyph::Cube:
+  {
+    // isometric cube: outer hexagon + the three inner edges
+    const qreal R = s / 2 - w / 2;
+    QPointF v[6];
+    for (int i = 0; i < 6; i++)
+    {
+      const qreal a = (M_PI / 3) * i - M_PI / 2;
+      v[i] = c + QPointF(R * std::cos(a), R * std::sin(a));
+    }
+    QPainterPath hex;
+    hex.moveTo(v[0]);
+    for (int i = 1; i < 6; i++)
+      hex.lineTo(v[i]);
+    hex.closeSubpath();
+    p.setBrush(Qt::NoBrush);
+    p.setPen(pen(th.accent, w));
+    p.drawPath(hex);
+    p.setPen(pen(th.accent2, w * 0.8));
+    p.drawLine(c, v[1]);
+    p.drawLine(c, v[3]);
+    p.drawLine(c, v[5]);
+    break;
+  }
+  case Glyph::Ring:
+  {
+    p.setBrush(Qt::NoBrush);
+    p.setPen(pen(th.accent, w));
+    p.drawEllipse(c, s / 2 - w / 2, s / 2 - w / 2);
+    p.setPen(Qt::NoPen);
+    p.setBrush(th.accent2);
+    p.drawEllipse(c, s * 0.13, s * 0.13);
+    break;
+  }
+  case Glyph::Tower:
+  {
+    p.setPen(Qt::NoPen);
+    const qreal h = s * 0.2, gap = s * 0.1;
+    for (int i = 0; i < 3; i++)
+    {
+      const qreal y = r.top() + (r.height() - (3 * h + 2 * gap)) / 2 + i * (h + gap);
+      const qreal inset = i * s * 0.06;
+      p.setBrush(i == 1 ? th.accent2 : th.accent);
+      p.drawRoundedRect(QRectF(c.x() - s / 2 + inset, y, s - 2 * inset, h), h * 0.3, h * 0.3);
+    }
+    break;
+  }
+  case Glyph::Screens:
+  case Glyph::Screens3D:
+  {
+    const bool three = th.glyph == Glyph::Screens3D;
+    const qreal gap = s * 0.1;
+    const qreal topW = s * (three ? 1.0 : 0.82), botW = s * 0.82, h = (s - gap) / 2;
+    QRectF top(c.x() - topW / 2, c.y() - gap / 2 - h, topW, h);
+    QRectF bot(c.x() - botW / 2, c.y() + gap / 2, botW, h);
+    p.setBrush(Qt::NoBrush);
+    if (three)
+    {  // a depth shadow: the "3D"
+      p.setPen(pen(th.accent2, w * 0.7));
+      p.drawRoundedRect(top.translated(s * 0.07, -s * 0.07).adjusted(w / 2, w / 2, -w / 2, -w / 2), h * 0.18, h * 0.18);
+    }
+    p.setPen(pen(th.accent, w));
+    p.setBrush(three ? (backdrop.isValid() ? backdrop : th.panel) : QBrush(Qt::NoBrush));
+    p.drawRoundedRect(top.adjusted(w / 2, w / 2, -w / 2, -w / 2), h * 0.18, h * 0.18);
+    p.setBrush(Qt::NoBrush);
+    p.setPen(pen(three ? th.accent : th.accent2, w));
+    p.drawRoundedRect(bot.adjusted(w / 2, w / 2, -w / 2, -w / 2), h * 0.18, h * 0.18);
+    break;
+  }
+  case Glyph::Wide:
+  {
+    const qreal h = s * 0.56;
+    QRectF body(c.x() - s / 2 + w / 2, c.y() - h / 2, s - w, h);
+    p.setBrush(Qt::NoBrush);
+    p.setPen(pen(th.accent, w));
+    p.drawRoundedRect(body, h / 2, h / 2);
+    QPainterPath wave;
+    const qreal x0 = body.left() + h * 0.42, x1 = body.right() - h * 0.42;
+    wave.moveTo(x0, c.y() + h * 0.06);
+    wave.cubicTo(x0 + (x1 - x0) * 0.35, c.y() - h * 0.28, x0 + (x1 - x0) * 0.65, c.y() + h * 0.30, x1, c.y() - h * 0.06);
+    p.setPen(pen(th.accent2, w * 0.7));
+    p.drawPath(wave);
+    break;
+  }
+  }
+  p.restore();
+}
+
+// ---- play log ------------------------------------------------------------------------------------------------------
+
+void SetLogTag(const QString& slug) { s_tag = slug; }
+
+void Log(const QString& line)
+{
+  const QByteArray b = QStringLiteral("[%1] %2\n").arg(s_tag, line).toUtf8();
+  std::fwrite(b.constData(), 1, size_t(b.size()), stdout);
+  std::fflush(stdout);
+}
+
+QString Quote(QString s)
+{
+  s.replace(QLatin1Char('"'), QLatin1Char('\''));
+  s.replace(QLatin1Char('\n'), QLatin1Char(' '));
+  return QStringLiteral("\"%1\"").arg(s);
+}
+
+int Heat()
+{
+#ifdef __APPLE__
+  using Msg = long (*)(id, SEL);
+  using Get = id (*)(id, SEL);
+  id info = reinterpret_cast<Get>(objc_msgSend)(reinterpret_cast<id>(objc_getClass("NSProcessInfo")),
+                                                 sel_registerName("processInfo"));
+  return info ? int(reinterpret_cast<Msg>(objc_msgSend)(info, sel_registerName("thermalState"))) : -1;
+#else
+  return -1;
+#endif
+}
+
+Perf& ThePerf()
+{
+  static Perf perf;
+  return perf;
+}
+
+void Perf::Start(const QString& title, Sample sample, Summary summary)
+{
+  Stop();
+  m_title = title;
+  m_sample = std::move(sample);
+  m_summary = std::move(summary);
+  m_window.clear();
+  m_clock.start();
+  m_timer.setInterval(1000);
+  QObject::disconnect(&m_timer, nullptr, nullptr, nullptr);
+  QObject::connect(&m_timer, &QTimer::timeout, [this] {
+    if (m_sample)
+      m_window.push_back(m_sample());
+    if (m_window.size() < 10)
+      return;
+    double sum = 0, mn = 1e9, mx = 0;
+    for (double f : m_window)
+    {
+      sum += f;
+      mn = std::min(mn, f);
+      mx = std::max(mx, f);
+    }
+    Log(QStringLiteral("perf t=%1 fps=%2 min=%3 max=%4 heat=%5 %6")
+            .arg(m_clock.elapsed() / 1000)
+            .arg(sum / double(m_window.size()), 0, 'f', 1)
+            .arg(mn, 0, 'f', 1)
+            .arg(mx, 0, 'f', 1)
+            .arg(Heat())
+            .arg(m_summary ? m_summary() : QString()));
+    m_window.clear();
+  });
+  m_timer.start();
+}
+
+void Perf::Stop()
+{
+  if (!m_timer.isActive())
+    return;
+  m_timer.stop();
+  Log(QStringLiteral("stop title=%1 played_s=%2").arg(Quote(m_title)).arg(m_clock.elapsed() / 1000));
+}
+
+// ---- the home screen -----------------------------------------------------------------------------------------------
+
+Home::Home(Theme theme, QString settingsDir, Reader reader, Extra extra, QWidget* parent)
+    : QWidget(parent), m_theme(std::move(theme)), m_dir(QDir(settingsDir).filePath(QStringLiteral("home"))),
+      m_reader(std::move(reader)), m_extra(std::move(extra))
+{
+  SetLogTag(m_theme.slug);
+  setAcceptDrops(true);
+  setMouseTracking(true);
+  setAutoFillBackground(false);
+  setAttribute(Qt::WA_OpaquePaintEvent);
+  QDir().mkpath(m_dir + QStringLiteral("/art"));
+
+  auto repaint = [this](const QVariant&) { update(); };
+  m_statusFade.setDuration(250);
+  connect(&m_statusFade, &QVariantAnimation::valueChanged, this, repaint);
+  m_panelGrow.setDuration(160);
+  m_panelGrow.setStartValue(1.0);
+  m_panelGrow.setEndValue(1.0);
+  connect(&m_panelGrow, &QVariantAnimation::valueChanged, this, repaint);
+  m_launchFade.setDuration(300);
+  connect(&m_launchFade, &QVariantAnimation::valueChanged, this, repaint);
+  m_launchPop.setDuration(450);
+  m_launchPop.setEasingCurve(QEasingCurve::OutBack);
+  connect(&m_launchPop, &QVariantAnimation::valueChanged, this, repaint);
+  m_statusTimer.setSingleShot(true);
+  connect(&m_statusTimer, &QTimer::timeout, this, [this] {
+    m_statusFade.stop();
+    m_statusFade.setStartValue(m_statusFade.currentValue().isValid() ? m_statusFade.currentValue() : 1.0);
+    m_statusFade.setEndValue(0.0);
+    m_statusFade.start();
+  });
+  Refresh();
+
+  // Test aid: KONSOLE_TEST_PLAY=<file> acts as a drop 6 seconds after the app opens.
+  const QString test = qEnvironmentVariable("KONSOLE_TEST_PLAY");
+  if (!test.isEmpty())
+    QTimer::singleShot(6000, this, [this, test] { Play(test); });
+}
+
+QString Home::ArtPath(const QString& id) const
+{
+  QString safe = id;
+  safe.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9_.-]")), QStringLiteral("_"));
+  return m_dir + QStringLiteral("/art/") + safe + QStringLiteral(".png");
+}
+
+std::vector<Recent> Home::LoadRecent() const
+{
+  std::vector<Recent> out;
+  QFile f(m_dir + QStringLiteral("/recent.json"));
+  if (!f.open(QIODevice::ReadOnly))
+    return out;
+  for (const QJsonValue& v : QJsonDocument::fromJson(f.readAll()).array())
+  {
+    const QJsonObject o = v.toObject();
+    out.push_back({o.value(QLatin1String("path")).toString(), o.value(QLatin1String("name")).toString(),
+                   o.value(QLatin1String("id")).toString(), qint64(o.value(QLatin1String("played")).toDouble())});
+  }
+  return out;
+}
+
+void Home::SaveRecent(const std::vector<Recent>& list)
+{
+  QJsonArray arr;
+  for (const Recent& r : list)
+    arr.append(QJsonObject{{QLatin1String("path"), r.path},
+                           {QLatin1String("name"), r.name},
+                           {QLatin1String("id"), r.id},
+                           {QLatin1String("played"), double(r.played)}});
+  QSaveFile f(m_dir + QStringLiteral("/recent.json"));
+  if (f.open(QIODevice::WriteOnly))
+  {
+    f.write(QJsonDocument(arr).toJson());
+    f.commit();
+  }
+}
+
+void Home::Remember(const QString& path, const GameInfo& info)
+{
+  std::vector<Recent> list = LoadRecent();
+  const QString key = QFileInfo(path).absoluteFilePath();
+  list.erase(std::remove_if(list.begin(), list.end(), [&](const Recent& r) { return r.path == key; }), list.end());
+  const QString id = info.id.isEmpty()
+                         ? QString::fromLatin1(QCryptographicHash::hash(key.toUtf8(), QCryptographicHash::Sha1).toHex().left(16))
+                         : info.id;
+  list.insert(list.begin(), Recent{key, info.name.isEmpty() ? QFileInfo(path).completeBaseName() : info.name, id,
+                                   QDateTime::currentSecsSinceEpoch()});
+  if (int(list.size()) > kMaxRecent)
+    list.resize(kMaxRecent);
+  SaveRecent(list);
+  if (!info.art.isNull())
+    info.art.save(ArtPath(id), "PNG");
+}
+
+void Home::Refresh()
+{
+  m_tiles.clear();
+  for (const Recent& r : LoadRecent())
+  {
+    Tile t;
+    t.game = r;
+    t.art.load(ArtPath(r.id));
+    t.exists = QFileInfo::exists(r.path);
+    m_tiles.push_back(std::move(t));
+  }
+  m_hoverTile = -1;
+  Layout();
+  update();
+}
+
+QRectF Home::PanelRect() const
+{
+  const qreal w = std::min<qreal>(760, width() - 96), h = 300;
+  // the column: panel, status (16 + 32), recent label + tiles; centred vertically as a block
+  const int perRow = std::max(1, int((std::min<qreal>(1100, width() - 48) + 24) / (132 + 24)));
+  const int rows = m_tiles.empty() ? 0 : int((m_tiles.size() + perRow - 1) / perRow);
+  const qreal recentH = rows ? 36 + 18 + 14 + rows * (132 + 8 + 18 + 24) : 0;
+  const qreal total = h + 48 + recentH;
+  const qreal top = std::max<qreal>(32, (height() - total) / 2);
+  return QRectF((width() - w) / 2, top, w, h);
+}
+
+void Home::Layout()
+{
+  const QRectF panel = PanelRect();
+  const qreal rowW = std::min<qreal>(1100, width() - 48);
+  const int perRow = std::max(1, int((rowW + 24) / (132 + 24)));
+  qreal y = panel.bottom() + 48 + 36 + 18 + 14;
+  for (size_t i = 0; i < m_tiles.size(); i += size_t(perRow))
+  {
+    const size_t n = std::min(m_tiles.size() - i, size_t(perRow));
+    const qreal lineW = n * 132 + (n - 1) * 24;
+    qreal x = (width() - lineW) / 2;
+    for (size_t k = 0; k < n; k++, x += 132 + 24)
+      m_tiles[i + k].rect = QRectF(x, y, 132, 132);
+    y += 132 + 8 + 18 + 24;
+  }
+}
+
+void Home::showEvent(QShowEvent*) { Refresh(); }
+
+void Home::paintEvent(QPaintEvent*)
+{
+  Layout();
+  QPainter p(this);
+  p.setRenderHint(QPainter::Antialiasing);
+  p.setRenderHint(QPainter::TextAntialiasing);
+  p.setRenderHint(QPainter::SmoothPixmapTransform);
+  p.fillRect(rect(), m_theme.ink);
+
+  // the drop panel
+  const qreal grow = m_panelGrow.currentValue().isValid() ? m_panelGrow.currentValue().toReal() : 1.0;
+  QRectF panel = PanelRect();
+  const QPointF pc = panel.center();
+  panel = QRectF(pc.x() - panel.width() * grow / 2, pc.y() - panel.height() * grow / 2, panel.width() * grow,
+                 panel.height() * grow);
+  p.setPen(Qt::NoPen);
+  p.setBrush(m_theme.panel);
+  p.drawRoundedRect(panel, 28, 28);
+  QPen dash(m_dragging || m_hoverPanel ? m_theme.accent : Dim(), 2);
+  dash.setDashPattern({5, 4});  // 10 / 8 at a 2 px pen
+  p.setPen(dash);
+  p.setBrush(Qt::NoBrush);
+  p.drawRoundedRect(panel.adjusted(6, 6, -6, -6), 22, 22);
+
+  const QString title = m_busy        ? QStringLiteral("One moment…")
+                        : m_dragging  ? QStringLiteral("Let go to play")
+                                      : QStringLiteral("Drop %1 %2 game here").arg(m_theme.article, m_theme.app);
+  const QString hint = QStringLiteral("%1  ·  or click to pick one").arg(m_theme.hint);
+  const QFont tf = Font(34, QFont::Bold), hf = Font(16);
+  const qreal block = 64 + 18 + QFontMetricsF(tf).height() + 8 + QFontMetricsF(hf).height();
+  qreal y = panel.center().y() - block / 2;
+  DrawGlyph(p, QRectF(panel.center().x() - 32, y, 64, 64), m_theme);
+  y += 64 + 18;
+  p.setFont(tf);
+  p.setPen(Text());
+  p.drawText(QRectF(panel.left() + 24, y, panel.width() - 48, QFontMetricsF(tf).height()), Qt::AlignCenter, title);
+  y += QFontMetricsF(tf).height() + 8;
+  p.setFont(hf);
+  p.setPen(Dim());
+  p.drawText(QRectF(panel.left() + 24, y, panel.width() - 48, QFontMetricsF(hf).height()), Qt::AlignCenter, hint);
+
+  // the status line
+  const qreal sa = m_statusFade.currentValue().isValid() ? m_statusFade.currentValue().toReal() : 0.0;
+  if (sa > 0.001 && !m_status.isEmpty())
+  {
+    QColor c = m_statusError ? Alert() : m_theme.ok;
+    c.setAlphaF(float(sa));
+    p.setPen(c);
+    p.setFont(Font(16));
+    const qreal w = std::min<qreal>(700, width() - 48);
+    p.drawText(QRectF((width() - w) / 2, PanelRect().bottom() + 16, w, 44), Qt::AlignHCenter | Qt::AlignTop | Qt::TextWordWrap,
+               m_status);
+  }
+
+  // played recently
+  if (!m_tiles.empty())
+  {
+    QFont lf = Font(13, QFont::DemiBold);
+    lf.setLetterSpacing(QFont::AbsoluteSpacing, 1.6);
+    p.setFont(lf);
+    p.setPen(Dim());
+    p.drawText(QRectF(0, PanelRect().bottom() + 48 + 36, width(), 18), Qt::AlignCenter, QStringLiteral("PLAYED RECENTLY"));
+    const QFont nf = Font(13);
+    for (size_t i = 0; i < m_tiles.size(); i++)
+    {
+      const Tile& t = m_tiles[i];
+      const qreal sc = int(i) == m_hoverTile && t.exists ? 1.05 : 1.0;
+      const QRectF r(t.rect.center().x() - 66 * sc, t.rect.center().y() - 66 * sc, 132 * sc, 132 * sc);
+      p.setOpacity(t.exists ? 1.0 : 0.35);
+      if (!t.art.isNull())
+      {
+        DrawArt(p, r, 16, t.art, m_theme.panel, devicePixelRatioF());
+      }
+      else
+      {
+        QPainterPath clip;
+        clip.addRoundedRect(r, 16, 16);
+        p.setPen(Qt::NoPen);
+        p.setBrush(m_theme.panel);
+        p.drawPath(clip);
+        DrawGlyph(p, QRectF(r.center().x() - 28, r.center().y() - 28, 56, 56), m_theme);
+      }
+      p.setFont(nf);
+      p.setPen(Text());
+      const QString name = QFontMetricsF(nf).elidedText(t.game.name, Qt::ElideRight, 132);
+      p.drawText(QRectF(t.rect.left(), t.rect.bottom() + 8, 132, 18), Qt::AlignHCenter | Qt::AlignTop, name);
+      p.setOpacity(1.0);
+    }
+  }
+
+  // the launch layer
+  const qreal la = m_launchFade.currentValue().isValid() ? m_launchFade.currentValue().toReal() : 0.0;
+  if (la > 0.001)
+  {
+    p.setOpacity(la);
+    p.fillRect(rect(), m_theme.ink);
+    const qreal pop = m_launchPop.currentValue().isValid() ? m_launchPop.currentValue().toReal() : 0.6;
+    const qreal side = 300 * pop;
+    const QFont nf = Font(30, QFont::Bold);
+    const qreal blockH = 300 + 26 + QFontMetricsF(nf).height();
+    const QPointF cc(width() / 2.0, (height() - blockH) / 2 + 150);
+    const QRectF art(cc.x() - side / 2, cc.y() - side / 2, side, side);
+    // glow: 0 0 60 6, accent at 50 %
+    if (m_glowFor != QSize(300, 300) || m_glow.isNull())
+    {  // made once at full size; scaled with the pop
+      m_glowFor = QSize(300, 300);
+      m_glow = SoftGlow(m_glowFor, 26, 6, 60, m_theme.accent, 0.5);
+    }
+    const qreal gw = m_glow.width() * pop, gh = m_glow.height() * pop;
+    p.drawImage(QRectF(cc.x() - gw / 2, cc.y() - gh / 2, gw, gh), m_glow);
+    if (!m_launchArt.isNull())
+    {
+      DrawArt(p, art, 26, m_launchArt, m_theme.panel, devicePixelRatioF());
+    }
+    else
+    {
+      QPainterPath clip;
+      clip.addRoundedRect(art, 26, 26);
+      p.setBrush(m_theme.panel);
+      p.drawPath(clip);
+      DrawGlyph(p, QRectF(cc.x() - side * 0.3, cc.y() - side * 0.3, side * 0.6, side * 0.6), m_theme);
+    }
+    p.setFont(nf);
+    p.setPen(Text());
+    const qreal w = std::min<qreal>(700, width() - 48);
+    p.drawText(QRectF((width() - w) / 2, (height() - blockH) / 2 + 300 + 26, w, QFontMetricsF(nf).height() * 2),
+               Qt::AlignHCenter | Qt::AlignTop | Qt::TextWordWrap, m_launchName);
+    p.setOpacity(1.0);
+  }
+}
+
+void Home::ShowStatus(const QString& text, bool error, bool fade)
+{
+  m_status = text;
+  m_statusError = error;
+  m_statusFade.stop();
+  m_statusFade.setStartValue(m_statusFade.currentValue().isValid() ? m_statusFade.currentValue() : 0.0);
+  m_statusFade.setEndValue(text.isEmpty() ? 0.0 : 1.0);
+  m_statusFade.start();
+  m_statusTimer.stop();
+  if (fade && !text.isEmpty())
+    m_statusTimer.start(6000);
+}
+
+void Home::SetHover(bool on)
+{
+  if (m_dragging == on)
+    return;
+  m_dragging = on;
+  m_panelGrow.stop();
+  m_panelGrow.setStartValue(m_panelGrow.currentValue().isValid() ? m_panelGrow.currentValue() : 1.0);
+  m_panelGrow.setEndValue(on ? 1.03 : 1.0);
+  m_panelGrow.start();
+  update();
+}
+
+static QString FirstLocalFile(const QMimeData* m)
+{
+  if (!m || !m->hasUrls())
+    return {};
+  for (const QUrl& u : m->urls())
+    if (u.isLocalFile())
+      return u.toLocalFile();
+  return {};
+}
+
+void Home::dragEnterEvent(QDragEnterEvent* e)
+{
+  if (m_launching || FirstLocalFile(e->mimeData()).isEmpty())
+    return;
+  e->acceptProposedAction();
+  SetHover(true);
+}
+
+void Home::dragMoveEvent(QDragMoveEvent* e)
+{
+  if (!m_launching)
+    e->acceptProposedAction();
+}
+
+void Home::dragLeaveEvent(QDragLeaveEvent*) { SetHover(false); }
+
+void Home::dropEvent(QDropEvent* e)
+{
+  SetHover(false);
+  const QString path = FirstLocalFile(e->mimeData());
+  if (path.isEmpty() || m_launching)
+    return;
+  e->acceptProposedAction();
+  Play(path);
+}
+
+void Home::mouseMoveEvent(QMouseEvent* e)
+{
+  int hover = -1;
+  for (size_t i = 0; i < m_tiles.size(); i++)
+    if (m_tiles[i].rect.contains(e->position()))
+      hover = int(i);
+  const bool panel = PanelRect().contains(e->position());
+  if (hover != m_hoverTile || panel != m_hoverPanel)
+  {
+    m_hoverTile = hover;
+    m_hoverPanel = panel;
+    setCursor(hover >= 0 || panel ? Qt::PointingHandCursor : Qt::ArrowCursor);
+    update();
+  }
+}
+
+void Home::leaveEvent(QEvent*)
+{
+  m_hoverTile = -1;
+  m_hoverPanel = false;
+  update();
+}
+
+void Home::mousePressEvent(QMouseEvent* e)
+{
+  if (m_launching || m_busy || e->button() != Qt::LeftButton)
+    return;
+  for (const Tile& t : m_tiles)
+    if (t.rect.contains(e->position()))
+    {
+      if (!t.exists)
+        ShowStatus(QStringLiteral("%1 isn't where it was (%2). Is the drive plugged in?")
+                       .arg(t.game.name, QDir::toNativeSeparators(t.game.path)),
+                   true);
+      else
+        Play(t.game.path);
+      return;
+    }
+  if (PanelRect().contains(e->position()))
+    PickFile();
+}
+
+void Home::PickFile()
+{
+  QStringList pats;
+  for (const QString& x : m_theme.extensions)
+    pats << QStringLiteral("*.") + x;
+  const QString path = QFileDialog::getOpenFileName(
+      this, QStringLiteral("Pick a %1 game").arg(m_theme.app), QString(),
+      QStringLiteral("%1 games (%2)").arg(m_theme.app, pats.join(QLatin1Char(' '))));
+  if (!path.isEmpty())
+    Play(path);
+}
+
+void Home::Play(const QString& path)
+{
+  const QFileInfo fi(path);
+  const QString ext = fi.suffix().toLower();
+  if (!m_theme.extensions.contains(ext) && !fi.isDir())
+  {
+    Log(QStringLiteral("rejected file=%1 why=type").arg(Quote(fi.fileName())));
+    ShowStatus(QStringLiteral("“%1” isn't a %2 game. %2 games end in %3.").arg(fi.fileName(), m_theme.app, m_theme.hint),
+               true);
+    return;
+  }
+  SetBusy(true);
+  auto* watcher = new QFutureWatcher<GameInfo>(this);
+  connect(watcher, &QFutureWatcher<GameInfo>::finished, this, [this, watcher, path, fi] {
+    GameInfo info = watcher->result();
+    watcher->deleteLater();
+    SetBusy(false);
+    if (!info.ok && m_extra)
+    {
+      const QString msg = m_extra(path);
+      if (!msg.isEmpty())
+      {
+        ShowStatus(msg);
+        return;
+      }
+    }
+    if (!info.ok)
+    {
+      Log(QStringLiteral("rejected file=%1 why=%2").arg(Quote(fi.fileName()), Quote(info.error)));
+      ShowStatus(info.error.isEmpty() ? QStringLiteral("Couldn't read “%1” as a %2 game. It may be damaged.")
+                                             .arg(fi.fileName(), m_theme.app)
+                                       : info.error,
+                 true);
+      return;
+    }
+    Remember(path, info);
+    StartLaunch(path, info);
+  });
+  Reader reader = m_reader;
+  watcher->setFuture(QtConcurrent::run([reader, path] { return reader(path); }));
+}
+
+void Home::StartLaunch(const QString& path, const GameInfo& info)
+{
+  m_launching = true;
+  m_launchArt = info.art;
+  m_launchName = info.name.isEmpty() ? QFileInfo(path).completeBaseName() : info.name;
+  ShowStatus(QString(), false, false);
+  m_launchFade.stop();
+  m_launchFade.setStartValue(0.0);
+  m_launchFade.setEndValue(1.0);
+  m_launchFade.start();
+  m_launchPop.stop();
+  m_launchPop.setStartValue(0.6);
+  m_launchPop.setEndValue(1.0);
+  m_launchPop.start();
+  const QString name = m_launchName, id = info.id;
+  QTimer::singleShot(1400, this, [this, path, name, id] {
+    m_launching = false;
+    emit LaunchRequested(path, name, id);
+    // the host hides us while the game runs; when we come back, start clean
+    QTimer::singleShot(500, this, [this] {
+      m_launchFade.stop();
+      m_launchFade.setStartValue(0.0);
+      m_launchFade.setEndValue(0.0);
+      update();
+    });
+  });
+}
+}  // namespace Konsole
