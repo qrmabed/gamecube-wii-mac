@@ -15,14 +15,24 @@ jobs:
         with:
           submodules: recursive
       - name: Tools
-        run: brew install qt ninja
+        run: brew install ninja
+      # the official Qt release, not Homebrew's: it carries its own pieces and runs on older macOS
+      - name: Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.3"
+          host: mac
+          target: desktop
+          arch: clang_64
+          modules: qtimageformats
+          cache: true
       - name: "Configure, tuned for Apple M-series (-mcpu=apple-m2, link-time optimisation)"
         run: |
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
-            -DCMAKE_PREFIX_PATH="$(brew --prefix qt)" \
+            -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR" \
             -DCMAKE_C_FLAGS=-mcpu=apple-m2 -DCMAKE_CXX_FLAGS=-mcpu=apple-m2 \
             -DENABLE_LTO=ON \
             -DUSE_SYSTEM_LIBS=OFF \
