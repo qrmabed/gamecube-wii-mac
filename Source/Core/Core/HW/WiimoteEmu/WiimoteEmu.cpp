@@ -19,6 +19,7 @@
 #include "Common/Logging/Log.h"
 #include "Common/MathUtil.h"
 
+#include "Core/Config/KorysSettings.h"
 #include "Core/Config/MainSettings.h"
 #include "Core/Core.h"
 #include "Core/HW/Wiimote.h"
@@ -824,7 +825,7 @@ bool Wiimote::IsUpright() const
 void Wiimote::SetRumble(bool on)
 {
   const auto lock = GetStateLock();
-  m_rumble->controls.front()->control_ref->State(on);
+  m_rumble->controls.front()->control_ref->State(on && Config::Get(Config::MAIN_KORYS_RUMBLE));  // korys
 }
 
 void Wiimote::RefreshConfig()

@@ -95,7 +95,7 @@ void GraphicsModGroupConfig::Load()
         auto file_copy = file;
         UnifyPathSeparators(file_copy);
         if (known_paths.contains(file_copy))
-          return;
+          continue;  // korys: the folder's other mods still load (was: return)
 
         if (auto mod = GraphicsModConfig::Create(file_copy, source))
           m_graphics_mods.push_back(std::move(*mod));

@@ -248,6 +248,7 @@ private:
   QString m_korys_title;
   void KorysPlay(const QString& path, const QString& name, const QString& id);
   void KorysShowHome();
+  void KorysMenus();
   ToolBar* m_tool_bar;
   MenuBar* m_menu_bar;
   SearchBar* m_search_bar;

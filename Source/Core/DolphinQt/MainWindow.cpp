@@ -261,6 +261,7 @@ MainWindow::MainWindow(Core::System& system, std::unique_ptr<BootParameters> boo
   }
 
   InitControllers();
+  Korys::StartControllers(m_korys_home);  // korys: every controller plays at once, also plugged in later
   ConnectHotkeys();
 
 #if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
@@ -539,7 +540,12 @@ void MainWindow::CreateComponents()
 
 void MainWindow::ConnectMenuBar()
 {
-  setMenuBar(m_menu_bar);
+  // korys kool konsoles: the family's menu bar (common/DESIGN.md, "Menus") instead of Dolphin's. Dolphin's own
+  // MenuBar object stays alive (the rest of Dolphin talks to it) but is never the window's menu bar: not native,
+  // hidden, so none of its menus or shortcuts show up.
+  m_menu_bar->setNativeMenuBar(false);
+  m_menu_bar->hide();
+  KorysMenus();
   // File
   connect(m_menu_bar, &MenuBar::Open, this, &MainWindow::Open);
   connect(m_menu_bar, &MenuBar::Exit, this, &MainWindow::close);
@@ -792,6 +798,7 @@ void MainWindow::ConnectStack()
       Konsole::ThemeFor(Korys::Slug()),
       QString::fromStdString(File::GetUserPath(D_USER_IDX)), Korys::ReadDisc, {}, m_stack);
   m_stack->addWidget(m_korys_home);
+  m_korys_home->SetMods(Korys::ModSupport());
   connect(m_korys_home, &Konsole::Home::LaunchRequested, this, &MainWindow::KorysPlay);
   connect(&Settings::Instance(), &Settings::EmulationStateChanged, this, [this](Core::State state) {
     if (state == Core::State::Running && !Konsole::ThePerf().Running())
@@ -913,6 +920,37 @@ void MainWindow::KorysPlay(const QString& path, const QString& name, const QStri
                    .arg(Konsole::Quote(name), id, Konsole::Quote(QFileInfo(path).fileName()),
                         Korys::Summary()));
   StartGame(path, ScanForSecondDisc::Yes);
+}
+
+void MainWindow::KorysMenus()
+{
+  // the Game menu's actions only do something while a game runs (their keys work even when the menu is closed)
+  const auto playing = [this] {
+    const Core::State state = Core::GetState(m_system);
+    return state == Core::State::Running || state == Core::State::Paused;
+  };
+  const auto inGame = [playing](std::function<void()> fn) {
+    return [playing, fn] {
+      if (playing())
+        fn();
+    };
+  };
+  Konsole::MenuActions a;
+  a.about = [this] { ShowAboutDialog(); };
+  a.settings = [this] { ShowSettingsWindow(); };
+  a.controllers = [this] { ShowControllersWindow(); };
+  a.playing = playing;
+  a.paused = [this] { return Core::GetState(m_system) == Core::State::Paused; };
+  a.pause = inGame([this] { TogglePause(); });
+  a.restart = inGame([this] { Reset(); });
+  a.saveState = inGame([this] { StateSaveSlotAt(1); });
+  a.loadState = inGame([this] { StateLoadSlotAt(1); });
+  a.stop = inGame([this] { RequestStop(); });
+  a.players = Korys::Players;
+  a.rumble = Korys::Rumble;
+  a.setRumble = Korys::SetRumble;
+  Konsole::InstallMenuBar(this, m_korys_home, a);
+  Korys::StartTestHooks(m_korys_home, this);
 }
 
 void MainWindow::KorysShowHome()

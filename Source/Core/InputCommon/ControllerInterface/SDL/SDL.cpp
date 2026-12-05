@@ -3,6 +3,9 @@
 
 #include "InputCommon/ControllerInterface/SDL/SDL.h"
 
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <span>
 #include <thread>
 #include <vector>
@@ -223,6 +226,31 @@ InputBackend::InputBackend(ControllerInterface* controller_interface)
       {
         if (!HandleEventAndContinue(e))
           return;
+      }
+    }
+
+    // korys kool konsoles test aid: KONSOLE_TEST_PAD=<plug in after s>,<pull out after s> plugs a virtual gamepad
+    // in and out, so the controller hot-plug path can be tested on a machine with no controller
+    if (const char* test = std::getenv("KONSOLE_TEST_PAD"))
+    {
+      int plug = 0, pull = 0;
+      if (std::sscanf(test, "%d,%d", &plug, &pull) >= 1)
+      {
+        std::thread([plug, pull] {
+          std::this_thread::sleep_for(std::chrono::seconds(plug));
+          SDL_VirtualJoystickDesc desc;
+          SDL_INIT_INTERFACE(&desc);
+          desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+          desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+          desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+          desc.name = "Korys Test Pad";
+          const SDL_JoystickID id = SDL_AttachVirtualJoystick(&desc);
+          if (id && pull > plug)
+          {
+            std::this_thread::sleep_for(std::chrono::seconds(pull - plug));
+            SDL_DetachVirtualJoystick(id);
+          }
+        }).detach();
       }
     }
 

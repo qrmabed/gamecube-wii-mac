@@ -4,6 +4,8 @@
 #include "Core/HW/GCPad.h"
 
 #include "Common/Common.h"
+#include "Common/Config/Config.h"
+#include "Core/Config/KorysSettings.h"
 #include "Core/HW/GCPadEmu.h"
 #include "InputCommon/ControllerEmu/ControlGroup/ControlGroup.h"
 #include "InputCommon/GCPadStatus.h"
@@ -65,7 +67,9 @@ ControllerEmu::ControlGroup* GetGroup(int pad_num, PadGroup group)
 
 void Rumble(const int pad_num, const ControlState strength)
 {
-  static_cast<GCPad*>(s_config.GetController(pad_num))->SetOutput(strength);
+  // korys kool konsoles: Controls > Rumble switches every controller's rumble off/on
+  static_cast<GCPad*>(s_config.GetController(pad_num))
+      ->SetOutput(Config::Get(Config::MAIN_KORYS_RUMBLE) ? strength : 0.0);
 }
 
 void ResetRumble(const int pad_num)

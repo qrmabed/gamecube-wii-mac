@@ -10,7 +10,17 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFontMetricsF>
+#include <QAction>
+#include <QApplication>
+#include <QContextMenuEvent>
+#include <QDesktopServices>
 #include <QFutureWatcher>
+#include <QMainWindow>
+#include <QMenu>
+#include <QMenuBar>
+#include <QProcess>
+#include <QTemporaryDir>
+#include <QUrl>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QMimeData>
@@ -625,6 +635,12 @@ void Home::paintEvent(QPaintEvent*)
         p.drawPath(clip);
         DrawGlyph(p, QRectF(r.center().x() - 28, r.center().y() - 28, 56, 56), m_theme);
       }
+      if (int(i) == m_dropTile)
+      {  // a mod is being dragged over this game: accent outline
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(m_theme.accent, 3));
+        p.drawRoundedRect(r.adjusted(-4, -4, 4, 4), 19, 19);
+      }
       p.setFont(nf);
       p.setPen(Text());
       const QString name = QFontMetricsF(nf).elidedText(t.game.name, Qt::ElideRight, 132);
@@ -719,20 +735,206 @@ void Home::dragEnterEvent(QDragEnterEvent* e)
 
 void Home::dragMoveEvent(QDragMoveEvent* e)
 {
-  if (!m_launching)
-    e->acceptProposedAction();
+  if (m_launching)
+    return;
+  e->acceptProposedAction();
+  const int tile = m_mods.install ? TileAt(e->position()) : -1;
+  if (tile != m_dropTile)
+  {
+    m_dropTile = tile;
+    update();
+  }
 }
 
-void Home::dragLeaveEvent(QDragLeaveEvent*) { SetHover(false); }
+void Home::dragLeaveEvent(QDragLeaveEvent*)
+{
+  m_dropTile = -1;
+  SetHover(false);
+}
+
+int Home::TileAt(const QPointF& pos) const
+{
+  for (size_t i = 0; i < m_tiles.size(); i++)
+    if (m_tiles[i].rect.contains(pos))
+      return int(i);
+  return -1;
+}
+
+bool Home::IsGameFile(const QString& path) const
+{
+  return m_theme.extensions.contains(QFileInfo(path).suffix().toLower());
+}
+
+QString Home::SettingsDir() const
+{
+  QDir d(m_dir);
+  d.cdUp();
+  return d.path();
+}
 
 void Home::dropEvent(QDropEvent* e)
 {
+  const int tile = TileAt(e->position());
+  m_dropTile = -1;
   SetHover(false);
   const QString path = FirstLocalFile(e->mimeData());
-  if (path.isEmpty() || m_launching)
+  if (path.isEmpty() || m_launching || m_busy)
     return;
   e->acceptProposedAction();
-  Play(path);
+  // a game (also when dropped on a tile) plays; anything else may be a mod
+  if (!m_mods.install && !IsGameFile(path) &&
+      QFileInfo(path).suffix().compare(QLatin1String("zip"), Qt::CaseInsensitive) == 0)
+  {
+    ShowStatus(QStringLiteral("%1 games don't take mods.").arg(m_theme.app), true);
+    return;
+  }
+  if (IsGameFile(path) || !m_mods.install)
+  {
+    Play(path);
+    return;
+  }
+  if (tile >= 0 && m_tiles[size_t(tile)].exists)
+  {
+    InstallMod(path, m_tiles[size_t(tile)].game);
+    return;
+  }
+  const QString id = m_mods.gameIdOf ? m_mods.gameIdOf(path) : QString();
+  if (!id.isEmpty())
+  {
+    for (const Tile& t : m_tiles)
+      if (t.game.id.compare(id, Qt::CaseInsensitive) == 0)
+      {
+        InstallMod(path, t.game);
+        return;
+      }
+  }
+  const QFileInfo fi(path);
+  if (fi.isDir() || fi.suffix().compare(QLatin1String("zip"), Qt::CaseInsensitive) == 0)
+  {
+    ShowStatus(m_tiles.empty()
+                   ? QStringLiteral("To add a mod, play its game once, then drop the mod on the game's tile.")
+                   : QStringLiteral("Drop the mod on its game's tile under Played Recently."),
+               true);
+    return;
+  }
+  Play(path);  // not a game and not a mod: Play says what's wrong (or the host's Extra takes it)
+}
+
+// Unpacks a .zip into a fresh folder (the Mac's own ditto, else unzip). Empty on failure.
+static QString Unpack(const QString& zip, const QString& into)
+{
+  QDir().mkpath(into);
+#ifdef __APPLE__
+  const int r = QProcess::execute(QStringLiteral("/usr/bin/ditto"), {QStringLiteral("-x"), QStringLiteral("-k"), zip, into});
+#else
+  const int r = QProcess::execute(QStringLiteral("unzip"), {QStringLiteral("-q"), QStringLiteral("-o"), zip, QStringLiteral("-d"), into});
+#endif
+  if (r != 0)
+    return {};
+  // a zip holding one folder: that folder is the mod
+  const QStringList entries = QDir(into).entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden);
+  QStringList real;
+  for (const QString& e : entries)
+    if (e != QLatin1String("__MACOSX") && e != QLatin1String(".DS_Store"))
+      real << e;
+  if (real.size() == 1 && QFileInfo(QDir(into).filePath(real[0])).isDir())
+    return QDir(into).filePath(real[0]);
+  return into;
+}
+
+void Home::InstallMod(const QString& path, const Recent& game)
+{
+  const QFileInfo fi(path);
+  const QString ext = fi.suffix().toLower();
+  if (ext == QLatin1String("7z") || ext == QLatin1String("rar"))
+  {
+    ShowStatus(QStringLiteral("Double-click “%1” to unpack it first, then drop the folder here.").arg(fi.fileName()), true);
+    return;
+  }
+  SetBusy(true);
+  Log(QStringLiteral("mod file=%1 game=%2").arg(Quote(fi.fileName()), Quote(game.name)));
+  auto* watcher = new QFutureWatcher<QString>(this);
+  connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher] {
+    const QString msg = watcher->result();
+    watcher->deleteLater();
+    SetBusy(false);
+    const bool error = msg.startsWith(QLatin1Char('!'));
+    Log(QStringLiteral("mod result=%1").arg(Quote(error ? msg.mid(1) : msg)));
+    ShowStatus(error ? msg.mid(1) : msg, error);
+  });
+  const auto install = m_mods.install;
+  const QString tmp = m_dir + QStringLiteral("/unpack");
+  watcher->setFuture(QtConcurrent::run([install, path, game, ext, tmp]() -> QString {
+    QString src = path;
+    if (ext == QLatin1String("zip"))
+    {
+      QDir(tmp).removeRecursively();
+      src = Unpack(path, tmp + QLatin1Char('/') + QFileInfo(path).completeBaseName());
+      if (src.isEmpty())
+        return QStringLiteral("!Couldn't unpack “%1”. It may be damaged.").arg(QFileInfo(path).fileName());
+    }
+    QString msg = install(src, game);
+    QDir(tmp).removeRecursively();
+    return msg;
+  }));
+}
+
+void Home::Forget(const QString& path)
+{
+  std::vector<Recent> list = LoadRecent();
+  list.erase(std::remove_if(list.begin(), list.end(), [&](const Recent& r) { return r.path == path; }), list.end());
+  SaveRecent(list);
+  Refresh();
+}
+
+// Right-click a tile: its mods (switch each off/on), Show Mods in Finder, Remove from Played Recently.
+void Home::contextMenuEvent(QContextMenuEvent* e)
+{
+  if (m_launching || m_busy)
+    return;
+  const int i = TileAt(e->pos());
+  if (i < 0)
+    return;
+  const Recent game = m_tiles[size_t(i)].game;
+  QMenu menu(this);
+  if (m_mods.install)
+  {
+    const std::vector<ModInfo> mods = m_mods.list ? m_mods.list(game) : std::vector<ModInfo>{};
+    if (mods.empty())
+    {
+      menu.addAction(QStringLiteral("No mods yet: drop one on this tile"))->setEnabled(false);
+    }
+    else
+    {
+      menu.addSection(QStringLiteral("Mods"));
+      for (const ModInfo& m : mods)
+      {
+        QAction* a = menu.addAction(m.name);
+        a->setCheckable(true);
+        a->setChecked(m.enabled);
+        a->setEnabled(bool(m_mods.setEnabled));
+        connect(a, &QAction::toggled, this, [this, game, name = m.name](bool on) {
+          m_mods.setEnabled(game, name, on);
+          Log(QStringLiteral("mod %1 name=%2 game=%3").arg(on ? QStringLiteral("on") : QStringLiteral("off"),
+                                                             Quote(name), Quote(game.name)));
+          ShowStatus(QStringLiteral("%1 is %2 for %3.").arg(name, on ? QStringLiteral("on") : QStringLiteral("off"),
+                                                             game.name));
+        });
+      }
+    }
+    if (m_mods.folder)
+    {
+      const QString folder = m_mods.folder(game);
+      QAction* show = menu.addAction(QStringLiteral("Show Mods in Finder"));
+      show->setEnabled(QFileInfo(folder).isDir());
+      connect(show, &QAction::triggered, this,
+              [folder] { QDesktopServices::openUrl(QUrl::fromLocalFile(folder)); });
+    }
+    menu.addSeparator();
+  }
+  QAction* forget = menu.addAction(QStringLiteral("Remove from Played Recently"));
+  connect(forget, &QAction::triggered, this, [this, path = game.path] { Forget(path); });
+  menu.exec(e->globalPos());
 }
 
 void Home::mouseMoveEvent(QMouseEvent* e)
@@ -857,5 +1059,91 @@ void Home::StartLaunch(const QString& path, const GameInfo& info)
       update();
     });
   });
+}
+
+// ---- the Mac menu bar -----------------------------------------------------------------------------------------------
+
+QMenuBar* InstallMenuBar(QMainWindow* window, Home* home, const MenuActions& a)
+{
+  const QString app = home->theme().app;
+  auto* bar = new QMenuBar(nullptr);  // parentless: on the Mac one menu bar serves every window of the app
+  bar->setNativeMenuBar(true);
+  auto add = [](QMenu* menu, const QString& text, const QKeySequence& keys, const std::function<void()>& fn,
+                QAction::MenuRole role = QAction::NoRole) -> QAction* {
+    if (!fn)
+      return nullptr;
+    QAction* act = menu->addAction(text);
+    act->setShortcut(keys);
+    act->setMenuRole(role);
+    QObject::connect(act, &QAction::triggered, act, [fn] { fn(); });
+    return act;
+  };
+
+  // <App>: About, Settings… (the Mac moves these two into the app's own menu), Quit
+  QMenu* file = bar->addMenu(QStringLiteral("File"));
+  add(file, QStringLiteral("About %1").arg(app), {}, a.about, QAction::AboutRole);
+  add(file, QStringLiteral("Settings…"), QKeySequence(QStringLiteral("Ctrl+,")), a.settings, QAction::PreferencesRole);
+  add(file, QStringLiteral("Open Game…"), QKeySequence::Open, [home] { home->PickFile(); });
+  add(file, QStringLiteral("Show Saves in Finder"), {}, [home] {
+    QDesktopServices::openUrl(QUrl::fromLocalFile(home->SettingsDir()));
+  });
+  add(file, QStringLiteral("Quit %1").arg(app), QKeySequence::Quit, [] { QApplication::quit(); }, QAction::QuitRole);
+
+  QMenu* game = bar->addMenu(QStringLiteral("Game"));
+  QAction* pause = add(game, QStringLiteral("Pause"), QKeySequence(QStringLiteral("Ctrl+P")), a.pause);
+  add(game, QStringLiteral("Restart"), QKeySequence(QStringLiteral("Ctrl+R")), a.restart);
+  if (a.saveState || a.loadState)
+    game->addSeparator();
+  add(game, QStringLiteral("Save State"), QKeySequence(QStringLiteral("Ctrl+S")), a.saveState);
+  add(game, QStringLiteral("Load State"), QKeySequence(QStringLiteral("Ctrl+L")), a.loadState);
+  game->addSeparator();
+  add(game, QStringLiteral("Back to Home"), QKeySequence(QStringLiteral("Ctrl+.")), a.stop);
+  QObject::connect(game, &QMenu::aboutToShow, game, [game, pause, a] {
+    const bool on = a.playing && a.playing();
+    for (QAction* act : game->actions())
+      act->setEnabled(on);
+    if (pause)
+      pause->setText(a.paused && a.paused() ? QStringLiteral("Resume") : QStringLiteral("Pause"));
+  });
+
+  QMenu* controls = bar->addMenu(QStringLiteral("Controls"));
+  QObject::connect(controls, &QMenu::aboutToShow, controls, [controls, a] {
+    controls->clear();
+    const QStringList players = a.players ? a.players() : QStringList();
+    if (players.isEmpty())
+      controls->addAction(QStringLiteral("No controller: plug one in to play"))->setEnabled(false);
+    for (const QString& p : players)
+      controls->addAction(p)->setEnabled(false);
+    if (a.rumble && a.setRumble)
+    {
+      controls->addSeparator();
+      QAction* r = controls->addAction(QStringLiteral("Rumble"));
+      r->setCheckable(true);
+      r->setChecked(a.rumble());
+      auto set = a.setRumble;
+      QObject::connect(r, &QAction::toggled, r, [set](bool on) { set(on); });
+    }
+    if (a.controllers)
+    {
+      controls->addSeparator();
+      auto fn = a.controllers;
+      QObject::connect(controls->addAction(QStringLiteral("Controller Settings…")), &QAction::triggered, controls,
+                       [fn] { fn(); });
+    }
+  });
+  controls->addAction(QStringLiteral("…"));  // filled when opened (an empty menu would not open on the Mac)
+
+  QMenu* win = bar->addMenu(QStringLiteral("Window"));
+  add(win, QStringLiteral("Minimize"), QKeySequence(QStringLiteral("Ctrl+M")), [window] { window->showMinimized(); });
+  add(win, QStringLiteral("Enter Full Screen"), QKeySequence(QStringLiteral("Meta+Ctrl+F")),
+      a.fullScreen ? a.fullScreen : std::function<void()>([window] {
+        window->setWindowState(window->windowState() ^ Qt::WindowFullScreen);
+      }));
+
+  window->setMenuBar(bar);
+#ifndef __APPLE__
+  bar->hide();  // test runs on Linux: no menu inside the window, like the Mac
+#endif
+  return bar;
 }
 }  // namespace Konsole

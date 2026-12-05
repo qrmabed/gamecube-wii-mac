@@ -32,6 +32,7 @@ add_library(core
   Config/GraphicsSettings.cpp
   Config/GraphicsSettings.h
   Config/MainSettings.cpp
+  Config/KorysSettings.h
   Config/MainSettings.h
   Config/NetplaySettings.cpp
   Config/NetplaySettings.h

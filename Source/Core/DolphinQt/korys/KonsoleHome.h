@@ -14,6 +14,9 @@
 #include <QVariantAnimation>
 #include <QWidget>
 
+class QMainWindow;
+class QMenuBar;
+
 #include <functional>
 #include <vector>
 
@@ -99,6 +102,41 @@ struct Recent
   qint64 played = 0;
 };
 
+// Mods (common/DESIGN.md, "Mods"): what this console's mods are and where they go. Leave install empty when the
+// console takes none. Every callback runs on the UI thread except install (a worker thread: it may copy a lot).
+struct ModInfo
+{
+  QString name;
+  bool enabled = true;
+};
+struct Mods
+{
+  QString kinds;  // in messages: "texture packs and graphics mods"
+  // the game a dropped mod names by itself (a title id / game id among its folders), or empty if it doesn't
+  std::function<QString(const QString& path)> gameIdOf;
+  // install for this game (path = the dropped folder or file; zips are already unpacked by Home); returns the status
+  // line ("Added the texture pack “HD Pack” to Zelda."), or an error starting with '!'
+  std::function<QString(const QString& path, const Recent& game)> install;
+  std::function<std::vector<ModInfo>(const Recent& game)> list;
+  std::function<void(const Recent& game, const QString& mod, bool on)> setEnabled;
+  std::function<QString(const Recent& game)> folder;  // "Show Mods in Finder"
+};
+
+// The family's Mac menu bar (common/DESIGN.md, "Menus"): the same menus, names and keys in every app. Leave a
+// callback empty when the emulator can't do it: its item is left out (never shown greyed out for good).
+struct MenuActions
+{
+  std::function<void()> about, settings, controllers;
+  std::function<bool()> playing;            // the Game menu works only while a game runs
+  std::function<bool()> paused;             // "Pause" / "Resume"
+  std::function<void()> pause, restart, saveState, loadState, stop, fullScreen;
+  std::function<QStringList()> players;     // "Player 1: DualSense Wireless Controller"
+  std::function<bool()> rumble;             // empty = the console has no rumble
+  std::function<void(bool)> setRumble;
+};
+// Builds the menu bar into the window (on the Mac it becomes the top-of-screen menu bar, never inside the window).
+QMenuBar* InstallMenuBar(QMainWindow* window, class Home* home, const MenuActions& actions);
+
 class Home : public QWidget
 {
   Q_OBJECT
@@ -114,6 +152,9 @@ public:
   void ShowStatus(const QString& text, bool error = false, bool fade = true);
   void Play(const QString& path);                   // the same as a drop
   void SetBusy(bool busy) { m_busy = busy; update(); }
+  void SetMods(Mods mods) { m_mods = std::move(mods); }
+  void PickFile();                                  // File > Open Game…
+  QString SettingsDir() const;                      // ~/Library/Application Support/<App>
 
 signals:
   // After the launch animation: the host starts the game. `id`/`name` as read by the Reader.
@@ -127,6 +168,7 @@ protected:
   void dropEvent(class QDropEvent*) override;
   void mouseMoveEvent(class QMouseEvent*) override;
   void mousePressEvent(class QMouseEvent*) override;
+  void contextMenuEvent(class QContextMenuEvent*) override;
   void leaveEvent(class QEvent*) override;
   void showEvent(class QShowEvent*) override;
 
@@ -147,7 +189,10 @@ private:
   std::vector<Recent> LoadRecent() const;
   QString ArtPath(const QString& id) const;
   void StartLaunch(const QString& path, const GameInfo& info);
-  void PickFile();
+  int TileAt(const QPointF& pos) const;
+  bool IsGameFile(const QString& path) const;
+  void InstallMod(const QString& path, const Recent& game);
+  void Forget(const QString& path);
 
   Theme m_theme;
   QString m_dir;  // <settings>/home
@@ -155,6 +200,8 @@ private:
   Extra m_extra;
   std::vector<Tile> m_tiles;
   int m_hoverTile = -1;
+  int m_dropTile = -1;    // the tile a file is being dragged over (mods go to that game)
+  Mods m_mods;
   bool m_hoverPanel = false;
   bool m_dragging = false;
   bool m_busy = false;
