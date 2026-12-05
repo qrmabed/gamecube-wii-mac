@@ -809,7 +809,8 @@ void Home::dropEvent(QDropEvent* e)
       }
   }
   const QFileInfo fi(path);
-  if (fi.isDir() || fi.suffix().compare(QLatin1String("zip"), Qt::CaseInsensitive) == 0)
+  if (fi.isDir() || fi.suffix().compare(QLatin1String("zip"), Qt::CaseInsensitive) == 0 ||
+      m_mods.fileTypes.contains(fi.suffix().toLower()))
   {
     ShowStatus(m_tiles.empty()
                    ? QStringLiteral("To add a mod, play its game once, then drop the mod on the game's tile.")
@@ -1098,13 +1099,19 @@ QMenuBar* InstallMenuBar(QMainWindow* window, Home* home, const MenuActions& a)
   add(game, QStringLiteral("Load State"), QKeySequence(QStringLiteral("Ctrl+L")), a.loadState);
   game->addSeparator();
   add(game, QStringLiteral("Back to Home"), QKeySequence(QStringLiteral("Ctrl+.")), a.stop);
-  QObject::connect(game, &QMenu::aboutToShow, game, [game, pause, a] {
+  // kept up to date all the time (not only when the menu opens), so the keys work as soon as a game runs
+  auto refresh = [game, pause, a] {
     const bool on = a.playing && a.playing();
     for (QAction* act : game->actions())
       act->setEnabled(on);
     if (pause)
       pause->setText(a.paused && a.paused() ? QStringLiteral("Resume") : QStringLiteral("Pause"));
-  });
+  };
+  QObject::connect(game, &QMenu::aboutToShow, game, refresh);
+  auto* poll = new QTimer(bar);
+  QObject::connect(poll, &QTimer::timeout, bar, refresh);
+  poll->start(400);
+  refresh();
 
   QMenu* controls = bar->addMenu(QStringLiteral("Controls"));
   QObject::connect(controls, &QMenu::aboutToShow, controls, [controls, a] {

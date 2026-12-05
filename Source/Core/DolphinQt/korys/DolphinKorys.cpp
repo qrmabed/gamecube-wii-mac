@@ -855,6 +855,7 @@ Konsole::Mods ModSupport()
 {
   Konsole::Mods m;
   m.kinds = QStringLiteral("texture packs, graphics mods and codes");
+  m.fileTypes = {QStringLiteral("ini")};
   m.gameIdOf = GameIdOf;
   m.install = Install;
   m.list = List;

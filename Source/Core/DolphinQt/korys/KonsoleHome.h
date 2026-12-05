@@ -112,6 +112,7 @@ struct ModInfo
 struct Mods
 {
   QString kinds;  // in messages: "texture packs and graphics mods"
+  QStringList fileTypes;  // single-file mods this console takes, lower case, no dot ("pnach", "ips", "ini")
   // the game a dropped mod names by itself (a title id / game id among its folders), or empty if it doesn't
   std::function<QString(const QString& path)> gameIdOf;
   // install for this game (path = the dropped folder or file; zips are already unpacked by Home); returns the status
