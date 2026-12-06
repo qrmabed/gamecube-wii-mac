@@ -183,6 +183,8 @@ private:
   };
 
   void Layout();
+  void PaintHome(class QPainter& p);    // the drop panel, the message, the games played recently
+  void PaintLaunch(class QPainter& p);  // the launch picture, over everything
   QRectF PanelRect() const;
   void SetHover(bool on);
   void Remember(const QString& path, const GameInfo& info);

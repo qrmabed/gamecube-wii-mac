@@ -405,6 +405,9 @@ void Perf::Start(const QString& title, Sample sample, Summary summary)
 
 // True when jungleLauncher opened the app with a game (KONSOLE_PLAY): the app then closes when the game is put away.
 static bool s_fromLauncher = false;
+// True while the home screen stays plain dark for the launcher: the launcher's customer sees the launch picture and
+// the game, never this app's own home. A message about a game that will not open brings the home back.
+static bool s_bare = false;
 
 void Perf::Stop()
 {
@@ -468,6 +471,7 @@ Home::Home(Theme theme, QString settingsDir, Reader reader, Extra extra, QWidget
   if (!now.isEmpty())
   {
     s_fromLauncher = true;
+    s_bare = true;
     Log(QStringLiteral("from launcher"));
     QTimer::singleShot(300, this, [this, now] { Play(now); });
   }
@@ -585,7 +589,13 @@ void Home::paintEvent(QPaintEvent*)
   p.setRenderHint(QPainter::TextAntialiasing);
   p.setRenderHint(QPainter::SmoothPixmapTransform);
   p.fillRect(rect(), m_theme.ink);
+  if (!s_bare)
+    PaintHome(p);
+  PaintLaunch(p);
+}
 
+void Home::PaintHome(QPainter& p)
+{
   // the drop panel
   const qreal grow = m_panelGrow.currentValue().isValid() ? m_panelGrow.currentValue().toReal() : 1.0;
   QRectF panel = PanelRect();
@@ -673,11 +683,16 @@ void Home::paintEvent(QPaintEvent*)
     }
   }
 
+}
+
+void Home::PaintLaunch(QPainter& p)
+{
   // the launch layer
   const qreal la = m_launchFade.currentValue().isValid() ? m_launchFade.currentValue().toReal() : 0.0;
   if (la > 0.001)
   {
     p.setOpacity(la);
+    p.setPen(Qt::NoPen);
     p.fillRect(rect(), m_theme.ink);
     const qreal pop = m_launchPop.currentValue().isValid() ? m_launchPop.currentValue().toReal() : 0.6;
     const qreal side = 300 * pop;
@@ -718,6 +733,8 @@ void Home::ShowStatus(const QString& text, bool error, bool fade)
 {
   m_status = text;
   m_statusError = error;
+  if (error && !text.isEmpty())
+    s_bare = false;  // the game will not open: show the home, so the message has its place and a way on
   m_statusFade.stop();
   m_statusFade.setStartValue(m_statusFade.currentValue().isValid() ? m_statusFade.currentValue() : 0.0);
   m_statusFade.setEndValue(text.isEmpty() ? 0.0 : 1.0);
