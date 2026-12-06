@@ -403,12 +403,27 @@ void Perf::Start(const QString& title, Sample sample, Summary summary)
   m_timer.start();
 }
 
+// True when jungleLauncher opened the app with a game (KONSOLE_PLAY): the app then closes when the game is put away.
+static bool s_fromLauncher = false;
+
 void Perf::Stop()
 {
   if (!m_timer.isActive())
     return;
   m_timer.stop();
   Log(QStringLiteral("stop title=%1 played_s=%2").arg(Quote(m_title)).arg(m_clock.elapsed() / 1000));
+  if (!s_fromLauncher || !qApp)
+    return;
+  // The launcher gets the screen back: close the app the way the red button does. A short wait first, so a game
+  // that is only being restarted (stop, then start again) keeps the app open.
+  QTimer::singleShot(400, qApp, [] {
+    if (ThePerf().Running())
+      return;
+    Log(QStringLiteral("back to launcher"));
+    for (QWidget* w : QApplication::topLevelWidgets())
+      if (w->inherits("QMainWindow"))
+        w->close();
+  });
 }
 
 // ---- the home screen -----------------------------------------------------------------------------------------------
@@ -445,9 +460,18 @@ Home::Home(Theme theme, QString settingsDir, Reader reader, Extra extra, QWidget
   });
   Refresh();
 
+  // The launcher's entrance: KONSOLE_PLAY=<file> (set by jungleLauncher) opens that game at once, and the app
+  // closes when the game is put away (see Perf::Stop).
   // Test aid: KONSOLE_TEST_PLAY=<file> acts as a drop 6 seconds after the app opens.
+  const QString now = qEnvironmentVariable("KONSOLE_PLAY");
   const QString test = qEnvironmentVariable("KONSOLE_TEST_PLAY");
-  if (!test.isEmpty())
+  if (!now.isEmpty())
+  {
+    s_fromLauncher = true;
+    Log(QStringLiteral("from launcher"));
+    QTimer::singleShot(300, this, [this, now] { Play(now); });
+  }
+  else if (!test.isEmpty())
     QTimer::singleShot(6000, this, [this, test] { Play(test); });
 }
 
