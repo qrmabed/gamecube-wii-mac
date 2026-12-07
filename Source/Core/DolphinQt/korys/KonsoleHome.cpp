@@ -33,10 +33,12 @@
 #include <QtConcurrent/QtConcurrentRun>
 
 #include <algorithm>
+#include <memory>
 #include <cmath>
 #include <cstdio>
 
 #ifdef __APPLE__
+#include <dlfcn.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #endif
@@ -494,6 +496,59 @@ int TopStrip()
   }
 #endif
   return strip;
+}
+
+// ---- leaving a game with the controller
+// The two small middle buttons held together (View + Menu on an Xbox pad, Create + Options on a PlayStation one,
+// - and + on a Switch one) for a second put the game away, like "Back to Home" in the Game menu. Read straight from
+// the Mac's own controller list, so the emulator's own controller code is left alone.
+// KONSOLE_TEST_COMBO=<from>:<for> (seconds) holds them in tests.
+static bool ComboHeld()
+{
+  static const QStringList test = qEnvironmentVariable("KONSOLE_TEST_COMBO").split(QLatin1Char(':'));
+  if (test.size() == 2)
+  {
+    static QElapsedTimer clock;
+    if (!clock.isValid())
+      clock.start();
+    const double t = clock.elapsed() / 1000.0;
+    return t >= test[0].toDouble() && t < test[0].toDouble() + test[1].toDouble();
+  }
+#ifdef __APPLE__
+  static bool loaded = false;
+  if (!loaded)
+  {
+    loaded = true;
+    dlopen("/System/Library/Frameworks/GameController.framework/GameController", RTLD_LAZY);
+  }
+  id cls = reinterpret_cast<id>(objc_getClass("GCController"));
+  if (!cls)
+    return false;
+  using Get = id (*)(id, SEL);
+  using GetAt = id (*)(id, SEL, unsigned long);
+  using Count = unsigned long (*)(id, SEL);
+  using Flag = BOOL (*)(id, SEL);
+  using Has = BOOL (*)(id, SEL, SEL);
+  static const SEL controllers = sel_registerName("controllers"), count = sel_registerName("count"),
+                   at = sel_registerName("objectAtIndex:"), extended = sel_registerName("extendedGamepad"),
+                   menu = sel_registerName("buttonMenu"), options = sel_registerName("buttonOptions"),
+                   pressed = sel_registerName("isPressed"), responds = sel_registerName("respondsToSelector:");
+  id list = reinterpret_cast<Get>(objc_msgSend)(cls, controllers);
+  const unsigned long n = list ? reinterpret_cast<Count>(objc_msgSend)(list, count) : 0;
+  for (unsigned long i = 0; i < n; ++i)
+  {
+    id pad = reinterpret_cast<GetAt>(objc_msgSend)(list, at, i);
+    id ext = pad ? reinterpret_cast<Get>(objc_msgSend)(pad, extended) : nullptr;
+    if (!ext || !reinterpret_cast<Has>(objc_msgSend)(ext, responds, menu) ||
+        !reinterpret_cast<Has>(objc_msgSend)(ext, responds, options))
+      continue;
+    id m = reinterpret_cast<Get>(objc_msgSend)(ext, menu);
+    id o = reinterpret_cast<Get>(objc_msgSend)(ext, options);
+    if (m && o && reinterpret_cast<Flag>(objc_msgSend)(m, pressed) && reinterpret_cast<Flag>(objc_msgSend)(o, pressed))
+      return true;
+  }
+#endif
+  return false;
 }
 
 // The Mac shows a window's own background for a moment before the app has drawn in it: make that black too.
@@ -1337,6 +1392,29 @@ QMenuBar* InstallMenuBar(QMainWindow* window, Home* home, const MenuActions& a)
   add(game, QStringLiteral("Load State"), QKeySequence(QStringLiteral("Ctrl+L")), a.loadState);
   game->addSeparator();
   add(game, QStringLiteral("Back to Home"), QKeySequence(QStringLiteral("Ctrl+.")), a.stop);
+  if (a.stop && a.playing)
+  {  // the same from the controller: the two middle buttons held for a second (ComboHeld)
+    auto* watch = new QTimer(window);
+    watch->setInterval(100);
+    auto held = std::make_shared<int>(0);  // how long they have been down, in ms; -1 = done, waiting for let-go
+    QObject::connect(watch, &QTimer::timeout, window, [a, held] {
+      if (!a.playing() || !ComboHeld())
+      {
+        *held = 0;
+        return;
+      }
+      if (*held < 0)
+        return;
+      *held += 100;
+      if (*held >= 1000)
+      {
+        *held = -1;
+        Log(QStringLiteral("leave by=controller"));
+        a.stop();
+      }
+    });
+    watch->start();
+  }
   // kept up to date all the time (not only when the menu opens), so the keys work as soon as a game runs
   auto refresh = [game, pause, a] {
     const bool on = a.playing && a.playing();
