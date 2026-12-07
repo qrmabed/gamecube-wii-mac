@@ -28,6 +28,8 @@
 #include <QPainterPath>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QScreen>
+#include <QWindow>
 #include <QtConcurrent/QtConcurrentRun>
 
 #include <algorithm>
@@ -405,9 +407,20 @@ void Perf::Start(const QString& title, Sample sample, Summary summary)
 
 // True when jungleLauncher opened the app with a game (KONSOLE_PLAY): the app then closes when the game is put away.
 static bool s_fromLauncher = false;
-// True while the home screen stays plain dark for the launcher: the launcher's customer sees the launch picture and
-// the game, never this app's own home. A message about a game that will not open brings the home back.
+// True while the home screen stays plain dark for the launcher: the launcher's customer sees the
+// game on a black screen, never this app's own home. A message about a game that will not open brings the home back.
 static bool s_bare = false;
+
+// Gives the screen back to the launcher: closes the app the way the red button does, unless a game is running.
+static void BackToLauncher()
+{
+  if (ThePerf().Running())
+    return;
+  Log(QStringLiteral("back to launcher"));
+  for (QWidget* w : QApplication::topLevelWidgets())
+    if (w->inherits("QMainWindow"))
+      w->close();
+}
 
 void Perf::Stop()
 {
@@ -419,14 +432,154 @@ void Perf::Stop()
     return;
   // The launcher gets the screen back: close the app the way the red button does. A short wait first, so a game
   // that is only being restarted (stop, then start again) keeps the app open.
-  QTimer::singleShot(400, qApp, [] {
-    if (ThePerf().Running())
+  QTimer::singleShot(400, qApp, BackToLauncher);
+}
+
+// ---- one screen with the launcher ------------------------------------------------------------------------------------
+// Opened by jungleLauncher (KONSOLE_PLAY), the app has to look like a part of it: no desktop, no title bar, no window
+// seen opening. Its window has no frame and covers the whole screen from before it is first shown, on the same desktop
+// as the launcher's own black window. It never uses the Mac's "full screen", which slides over to another desktop. The
+// Dock and the menu bar stay away until the mouse goes to the edge of the screen, so Pause and Save State are still
+// there. Until the game draws, the window is as black as the launcher left the screen.
+bool FromLauncher()
+{
+  static const bool yes = !qEnvironmentVariable("KONSOLE_PLAY").isEmpty();
+  return yes;
+}
+
+namespace
+{
+void HideBars()
+{
+#ifdef __APPLE__
+  using Get = id (*)(id, SEL);
+  using Set = void (*)(id, SEL, unsigned long);
+  id app = reinterpret_cast<Get>(objc_msgSend)(reinterpret_cast<id>(objc_getClass("NSApplication")),
+                                                sel_registerName("sharedApplication"));
+  if (app)  // NSApplicationPresentationAutoHideDock | NSApplicationPresentationAutoHideMenuBar
+    reinterpret_cast<Set>(objc_msgSend)(app, sel_registerName("setPresentationOptions:"), (1UL << 0) | (1UL << 2));
+#endif
+}
+
+// The Mac shows a window's own background for a moment before the app has drawn in it: make that black too.
+void BlackBehind(QWidget* window)
+{
+#ifdef __APPLE__
+  using Get = id (*)(id, SEL);
+  using SetObj = void (*)(id, SEL, id);
+  id view = reinterpret_cast<id>(window->winId());
+  id win = view ? reinterpret_cast<Get>(objc_msgSend)(view, sel_registerName("window")) : nullptr;
+  id black = reinterpret_cast<Get>(objc_msgSend)(reinterpret_cast<id>(objc_getClass("NSColor")),
+                                                  sel_registerName("blackColor"));
+  if (win && black)
+    reinterpret_cast<SetObj>(objc_msgSend)(win, sel_registerName("setBackgroundColor:"), black);
+#else
+  (void)window;
+#endif
+}
+
+class Cover : public QObject
+{
+public:
+  explicit Cover(QWidget* window) : QObject(window), m_window(window)
+  {
+    setObjectName(QStringLiteral("korysCover"));
+    const bool shown = window->isVisible();
+    window->setWindowFlag(Qt::FramelessWindowHint, true);  // best before the first show: changing it later hides the
+    if (shown)                                             // window, so then it is shown again
+      window->show();
+    window->setMinimumSize(0, 0);
+    window->setMaximumSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX);
+    window->installEventFilter(this);
+    HideBars();
+    Fit();
+  }
+
+protected:
+  bool eventFilter(QObject*, QEvent* e) override
+  {
+    if (e->type() == QEvent::Show)
+    {  // the window exists now and is about to be seen
+      HideBars();
+      BlackBehind(m_window);
+    }
+    switch (e->type())
+    {
+    case QEvent::Show:
+    case QEvent::Resize:
+    case QEvent::Move:
+    case QEvent::WindowStateChange:
+      if (!m_pending)
+      {  // after the app's own code has had its say (restored sizes, "fit the window to the game")
+        m_pending = true;
+        QTimer::singleShot(0, this, [this] {
+          m_pending = false;
+          Fit();
+        });
+      }
+      break;
+    default:
+      break;
+    }
+    return false;
+  }
+
+public:
+  void Fit()
+  {
+    if (m_window->windowState() & Qt::WindowMinimized)
       return;
-    Log(QStringLiteral("back to launcher"));
-    for (QWidget* w : QApplication::topLevelWidgets())
-      if (w->inherits("QMainWindow"))
-        w->close();
-  });
+    QScreen* screen = m_window->windowHandle() ? m_window->windowHandle()->screen() : nullptr;
+    if (!screen)
+      screen = QGuiApplication::primaryScreen();
+    if (!screen)
+      return;
+    const QRect all = screen->geometry();
+    const QRect now = m_window->geometry();
+    if (now == all)
+    {
+      if (!m_said && m_window->isVisible())
+      {
+        m_said = true;
+        HideBars();
+        Log(QStringLiteral("cover screen=%1x%2 scale=%3").arg(all.width()).arg(all.height()).arg(screen->devicePixelRatio()));
+      }
+      return;
+    }
+    if (now == m_refused || m_tries > 40)  // the system will not give it: leave it be, never fight in a loop
+      return;
+    ++m_tries;
+    if (m_window->windowState() & (Qt::WindowMaximized | Qt::WindowFullScreen))
+      m_window->setWindowState(m_window->windowState() & ~(Qt::WindowMaximized | Qt::WindowFullScreen));
+    m_window->setMinimumSize(0, 0);
+    m_window->setMaximumSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX);
+    m_window->setGeometry(all);
+    if (m_window->isVisible() && m_window->geometry() != all)
+    {
+      m_refused = m_window->geometry();
+      Log(QStringLiteral("cover refused got=%1x%2+%3+%4 want=%5x%6")
+              .arg(m_refused.width()).arg(m_refused.height()).arg(m_refused.x()).arg(m_refused.y())
+              .arg(all.width()).arg(all.height()));
+    }
+  }
+
+private:
+  QWidget* m_window;
+  QRect m_refused;
+  int m_tries = 0;
+  bool m_pending = false;
+  bool m_said = false;
+};
+}  // namespace
+
+void CoverWindow(QWidget* window)
+{
+  if (!FromLauncher() || !window)
+    return;
+  if (QObject* have = window->findChild<QObject*>(QStringLiteral("korysCover"), Qt::FindDirectChildrenOnly))
+    static_cast<Cover*>(have)->Fit();  // again, right before the first show: the app may have restored a saved size
+  else
+    new Cover(window);
 }
 
 // ---- the home screen -----------------------------------------------------------------------------------------------
@@ -588,10 +741,11 @@ void Home::paintEvent(QPaintEvent*)
   p.setRenderHint(QPainter::Antialiasing);
   p.setRenderHint(QPainter::TextAntialiasing);
   p.setRenderHint(QPainter::SmoothPixmapTransform);
-  p.fillRect(rect(), m_theme.ink);
+  p.fillRect(rect(), s_bare ? QColor(3, 4, 4) : m_theme.ink);  // from the launcher: the black it left on the screen
   if (!s_bare)
     PaintHome(p);
-  PaintLaunch(p);
+  if (!s_bare)
+    PaintLaunch(p);  // the launcher has shown the game being served: no second picture of it
 }
 
 void Home::PaintHome(QPainter& p)
@@ -734,7 +888,11 @@ void Home::ShowStatus(const QString& text, bool error, bool fade)
   m_status = text;
   m_statusError = error;
   if (error && !text.isEmpty())
+  {
     s_bare = false;  // the game will not open: show the home, so the message has its place and a way on
+    if (s_fromLauncher && qApp)  // from the launcher there is nothing to do here but read it: then the store is back
+      QTimer::singleShot(6000, qApp, BackToLauncher);
+  }
   m_statusFade.stop();
   m_statusFade.setStartValue(m_statusFade.currentValue().isValid() ? m_statusFade.currentValue() : 0.0);
   m_statusFade.setEndValue(text.isEmpty() ? 0.0 : 1.0);
@@ -1108,6 +1266,7 @@ void Home::StartLaunch(const QString& path, const GameInfo& info)
 QMenuBar* InstallMenuBar(QMainWindow* window, Home* home, const MenuActions& a)
 {
   const QString app = home->theme().app;
+  CoverWindow(window);  // from the launcher (and if the app has not done it yet, before its first show)
   auto* bar = new QMenuBar(nullptr);  // parentless: on the Mac one menu bar serves every window of the app
   bar->setNativeMenuBar(true);
   auto add = [](QMenu* menu, const QString& text, const QKeySequence& keys, const std::function<void()>& fn,
@@ -1183,10 +1342,11 @@ QMenuBar* InstallMenuBar(QMainWindow* window, Home* home, const MenuActions& a)
 
   QMenu* win = bar->addMenu(QStringLiteral("Window"));
   add(win, QStringLiteral("Minimize"), QKeySequence(QStringLiteral("Ctrl+M")), [window] { window->showMinimized(); });
-  add(win, QStringLiteral("Enter Full Screen"), QKeySequence(QStringLiteral("Meta+Ctrl+F")),
-      a.fullScreen ? a.fullScreen : std::function<void()>([window] {
-        window->setWindowState(window->windowState() ^ Qt::WindowFullScreen);
-      }));
+  if (!FromLauncher())  // from the launcher the window covers the screen already
+    add(win, QStringLiteral("Enter Full Screen"), QKeySequence(QStringLiteral("Meta+Ctrl+F")),
+        a.fullScreen ? a.fullScreen : std::function<void()>([window] {
+          window->setWindowState(window->windowState() ^ Qt::WindowFullScreen);
+        }));
 
   window->setMenuBar(bar);
 #ifndef __APPLE__

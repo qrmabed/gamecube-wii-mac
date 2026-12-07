@@ -135,6 +135,13 @@ struct MenuActions
   std::function<bool()> rumble;             // empty = the console has no rumble
   std::function<void(bool)> setRumble;
 };
+// True when jungleLauncher opened the app with a game (KONSOLE_PLAY). The window then covers the whole screen with no
+// frame (set up by InstallMenuBar, before the window is first shown) and the Mac's own full screen is never used.
+bool FromLauncher();
+// Makes `window` that covering window when the launcher opened the app; otherwise does nothing. Call it before the
+// window is first shown; call it again right before that show if the app sets a size of its own in between.
+void CoverWindow(class QWidget* window);
+
 // Builds the menu bar into the window (on the Mac it becomes the top-of-screen menu bar, never inside the window).
 QMenuBar* InstallMenuBar(QMainWindow* window, class Home* home, const MenuActions& actions);
 

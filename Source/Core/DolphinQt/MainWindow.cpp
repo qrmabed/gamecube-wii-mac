@@ -257,6 +257,7 @@ MainWindow::MainWindow(Core::System& system, std::unique_ptr<BootParameters> boo
   }
   if (!Settings::Instance().IsBatchModeEnabled())
   {
+    Konsole::CoverWindow(this);  // korys: from jungleLauncher the window has no frame and covers the whole screen
     show();
   }
 
@@ -1188,6 +1189,8 @@ void MainWindow::FrameAdvance()
 
 void MainWindow::FullScreen()
 {
+  if (Konsole::FromLauncher())  // korys: the window covers the screen already; never the Mac's own full screen
+    return;
   // If the render widget is fullscreen we want to reset it to whatever is in
   // settings. If it's set to be fullscreen then it just remakes the window,
   // which probably isn't ideal.
@@ -1327,7 +1330,7 @@ void MainWindow::StartGame(std::unique_ptr<BootParameters>&& parameters)
     Discord::UpdateDiscordPresence();
 #endif
 
-  if (Config::Get(Config::MAIN_FULLSCREEN))
+  if (Config::Get(Config::MAIN_FULLSCREEN) && !Konsole::FromLauncher())
     m_fullscreen_requested = true;
 }
 
