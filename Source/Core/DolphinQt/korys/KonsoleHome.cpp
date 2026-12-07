@@ -437,8 +437,8 @@ void Perf::Stop()
 
 // ---- one screen with the launcher ------------------------------------------------------------------------------------
 // Opened by jungleLauncher (KONSOLE_PLAY), the app has to look like a part of it: no desktop, no title bar, no window
-// seen opening. Its window has no frame and covers the whole screen from before it is first shown, on the same desktop
-// as the launcher's own black window. It never uses the Mac's "full screen", which slides over to another desktop. The
+// seen opening. Its window has no frame and covers the whole screen (below a MacBook's camera notch) from before it is
+// first shown, on the same desktop as the launcher's own black window. It never uses the Mac's "full screen", which slides over to another desktop. The
 // Dock and the menu bar stay away until the mouse goes to the edge of the screen, so Pause and Save State are still
 // there. Until the game draws, the window is as black as the launcher left the screen.
 bool FromLauncher()
@@ -459,6 +459,41 @@ void HideBars()
   if (app)  // NSApplicationPresentationAutoHideDock | NSApplicationPresentationAutoHideMenuBar
     reinterpret_cast<Set>(objc_msgSend)(app, sel_registerName("setPresentationOptions:"), (1UL << 0) | (1UL << 2));
 #endif
+}
+
+// The strip at the top of a MacBook's screen that the camera notch cuts into, in points (0 on a screen without one).
+// A game's picture must not go under the notch, so the window starts below the strip; the launcher's own black window
+// shows there. KONSOLE_TEST_STRIP=<n> stands in for it in tests.
+int TopStrip()
+{
+  static int strip = -1;
+  if (strip >= 0)
+    return strip;
+  strip = 0;
+  bool ok = false;
+  const int test = qEnvironmentVariableIntValue("KONSOLE_TEST_STRIP", &ok);
+  if (ok && test > 0 && test < 200)
+    return strip = test;
+#ifdef __APPLE__
+  struct Insets  // NSEdgeInsets
+  {
+    double top, left, bottom, right;
+  };
+  using Get = id (*)(id, SEL);
+  using Has = BOOL (*)(id, SEL, SEL);
+  using GetInsets = Insets (*)(id, SEL);
+  id screens = reinterpret_cast<Get>(objc_msgSend)(reinterpret_cast<id>(objc_getClass("NSScreen")),
+                                                    sel_registerName("screens"));
+  id screen = screens ? reinterpret_cast<Get>(objc_msgSend)(screens, sel_registerName("firstObject")) : nullptr;
+  const SEL insets = sel_registerName("safeAreaInsets");
+  if (screen && reinterpret_cast<Has>(objc_msgSend)(screen, sel_registerName("respondsToSelector:"), insets))
+  {
+    const Insets in = reinterpret_cast<GetInsets>(objc_msgSend)(screen, insets);
+    if (in.top > 0.5 && in.top < 100.0)
+      strip = static_cast<int>(in.top + 0.5);
+  }
+#endif
+  return strip;
 }
 
 // The Mac shows a window's own background for a moment before the app has drawn in it: make that black too.
@@ -534,7 +569,9 @@ public:
       screen = QGuiApplication::primaryScreen();
     if (!screen)
       return;
-    const QRect all = screen->geometry();
+    QRect all = screen->geometry();
+    if (screen == QGuiApplication::primaryScreen())
+      all.setTop(all.top() + TopStrip());  // below the camera notch, if the screen has one
     const QRect now = m_window->geometry();
     if (now == all)
     {
@@ -542,7 +579,8 @@ public:
       {
         m_said = true;
         HideBars();
-        Log(QStringLiteral("cover screen=%1x%2 scale=%3").arg(all.width()).arg(all.height()).arg(screen->devicePixelRatio()));
+        Log(QStringLiteral("cover screen=%1x%2 scale=%3 strip=%4")
+                .arg(all.width()).arg(all.height()).arg(screen->devicePixelRatio()).arg(TopStrip()));
       }
       return;
     }
